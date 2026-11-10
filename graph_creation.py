@@ -5,19 +5,18 @@ from torch_geometric.utils import to_undirected
 
 
 def create_graph_2hop_recip(ranks, simm, q, k, identities, embeddings):
-    nbhs = ranks[q, :k]
-    nbhnbhs = ranks[nbhs, :k]
+    one_hop = ranks[q, :k]
+    two_hop = ranks[one_hop, :k]
 
-    source_nodes = torch.cat([torch.tensor([q]), nbhs]).repeat_interleave(k)
-    dst_nodes = torch.cat([nbhs, nbhnbhs.ravel()])
+    source_nodes = torch.cat([torch.tensor([q]), one_hop]).repeat_interleave(k)
+    dst_nodes = torch.cat([one_hop, two_hop.ravel()])
     edge_index = torch.stack([source_nodes, dst_nodes])
     node_ids, edge_index = torch.unique(edge_index, sorted=True, return_inverse=True)
     remapped_query_node = torch.where(node_ids == q)[0].item()
     # numnodes = node_ids.numel() + 1
     # nodes = torch.arange(0, numnodes, dtype=torch.int64)
-    edge_attr = simm[source_nodes, dst_nodes]
+    edge_attr = simm[source_nodes, dst_nodes][:, None]
     y = torch.tensor(identities[q] == identities[node_ids]).reshape(-1, 1).to(torch.float32)
-    edge_index, edge_attr = to_undirected(edge_index, edge_attr)
 
     # emb = torch.nn.functional.normalize(embeddings, dim=1)
     emb = embeddings
@@ -29,8 +28,47 @@ def create_graph_2hop_recip(ranks, simm, q, k, identities, embeddings):
     # rank_feat = torch.zeros(len(node_ids));
     x = torch.cat([is_reciprocal[:, None], sim_to_q[:, None], is_query[:, None]], dim=1)
     edge_index, edge_attr = to_undirected(edge_index, edge_attr, reduce="max")
+    edge_y = torch.from_numpy(identities[node_ids[edge_index[0]]] == identities[node_ids[edge_index[1]]]).float().reshape(-1, 1)
 
     # y = torch.cat([torch.tensor([1]), y]).reshape(-1, 1).to(torch.float32)
 
-    graph = Data(x, edge_index, edge_attr, y, query=remapped_query_node)
+    graph = Data(x, edge_index, edge_attr, y, query=remapped_query_node, edge_y=edge_y)
+    return graph
+
+
+def create_graph_2node_2hop_recip(ranks, simm, q1, q2, k, identities):
+    edge_indices = []
+    reciprocity_flags = []
+    # get neighborhood of both query nodes
+    for q in [q1, q2]:
+        one_hop = ranks[q, :k]
+        two_hop = ranks[one_hop, :k]
+
+        source_nodes = torch.cat([torch.tensor([q]), one_hop]).repeat_interleave(k)
+        dst_nodes = torch.cat([one_hop, two_hop.ravel()])
+        edge_indices.append(torch.stack([source_nodes, dst_nodes]))
+
+        reciprocity = (ranks[dst_nodes, :k] == source_nodes[:, None]).any(dim=1)
+        reciprocity_flags.append(reciprocity)
+
+    # add an edge between query nodes
+    edge_indices.append(torch.tensor([[q1], [q2]]))
+    reciprocity_flags.append(torch.tensor([(ranks[q1,:k] == q2).any() & (ranks[q2,:k] == q1).any()]))
+
+    reciprocity_flags = torch.cat(reciprocity_flags, dim=0)
+    edge_index = torch.cat(edge_indices, dim=1)
+
+    node_ids, edge_index = torch.unique(edge_index, sorted=True, return_inverse=True)
+    remapped_query_node1 = torch.where(node_ids == q1)[0].item()
+    remapped_query_node2 = torch.where(node_ids == q2)[0].item()
+    simms = simm[node_ids[edge_index[0]], node_ids[edge_index[1]]][:, None]
+    edge_attr = torch.cat([simms, reciprocity_flags[:, None]], dim=1)
+    y = torch.ones((len(node_ids), 1), dtype=torch.float32)
+    is_query = ((node_ids == q1) | (node_ids == q2)).float()
+    edge_index, edge_attr = to_undirected(edge_index, edge_attr, reduce="max")
+
+    x = torch.cat([is_query[:, None]], dim=1)
+    edge_y = torch.from_numpy(identities[node_ids[edge_index[0]]] == identities[node_ids[edge_index[1]]]).float().reshape(-1, 1)
+
+    graph = Data(x, edge_index, edge_attr, y, query1=remapped_query_node1, query2=remapped_query_node2, edge_y=edge_y)
     return graph

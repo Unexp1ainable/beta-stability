@@ -53,7 +53,7 @@ def _():
 
 
 
-    return lightning, pd
+    return (lightning,)
 
 
 @app.cell
@@ -86,14 +86,15 @@ def _(
     lightning,
     models,
 ):
+    from data_utils import PairwiseTopKDataset
 
     note = f"k{k}"
-    model_name = "first"
+    model_name = "alpha"
 
-    datamodule = TopKDataModule(datasets, k, NUM_WORKERS, BATCH_SIZE)
+    datamodule = TopKDataModule(datasets, k, NUM_WORKERS, BATCH_SIZE, PairwiseTopKDataset)
     test_batch = next(iter(datamodule.val_dataloader()))
 
-    model = models.RerankingModel(
+    model = models.EdgeClassifier(
         input_size=3,
         hidden_size=32,
         output_size=1,
@@ -116,6 +117,14 @@ def _(
         save_last=False,
     )
 
+    val_edge_acc_callback = ModelCheckpoint(
+        save_top_k=2,
+        filename="val_edge_acc-{epoch}-{step}-{val_edge_acc:.3f}",
+        monitor="val_edge_acc",
+        mode="max",
+        save_last=False,
+    )
+
     top1acc_callback = ModelCheckpoint(
         save_top_k=2,
         filename="top1_acc-{epoch}-{step}-{top1_acc:.3f}",
@@ -130,16 +139,17 @@ def _(
         accelerator="gpu",
         devices=[1],
         log_every_n_steps=1,
-        max_epochs=80,
+        max_epochs=50,
         accumulate_grad_batches=1,
         callbacks=[
             val_loss_callback,
             save_last_callback,
             top1acc_callback,
+            val_edge_acc_callback,
             # StochasticWeightAveraging(swa_lrs=1e-2)
             # EarlyStopping(monitor="val_loss", mode="min", patience=3, min_delta=0.01),
         ],
-        logger=TensorBoardLogger("logs/residual", name=model_name),
+        logger=TensorBoardLogger("logs/edge_classifier", name=model_name),
         # num_sanity_val_steps=0,
         # fast_dev_run=True
     )
@@ -152,22 +162,27 @@ def _(
 
 
 @app.cell
-def _(datamodule, models, pd, top1acc_callback, trainer):
-    best_model = models.RerankingModel.load_from_checkpoint(top1acc_callback.best_model_path)
+def _(datamodule, models, top1acc_callback, trainer):
+    best_model = models.EdgeClassifier.load_from_checkpoint(top1acc_callback.best_model_path)
     trainer.test(best_model, datamodule)
     print("\n--- Baseline ---")
-    trainer.test(best_model, datamodule)
+    # trainer.test(best_model, datamodule)
     tr_model = best_model.get_test_results()
     tr_rank1 = datamodule.get_rank_1_acc_test()
-    tr_model["method"]="Model"
-    tr_rank1["method"]="Baseline"
+    # tr_model["method"]="Model"
+    # tr_rank1["method"]="Baseline"
 
     print(f"Best model: {top1acc_callback.best_model_path}")
     print(f"Alpha: {best_model.alpha}")
 
-    res = pd.concat([tr_model, tr_rank1], axis=0)
-    print(res)
-    res
+    # res = pd.concat([tr_model, tr_rank1], axis=0)
+    diff = tr_model - tr_rank1
+
+    import marimo as mo
+
+    if mo.app_meta().mode == "script":
+        print(diff)
+    diff
     return
 
 

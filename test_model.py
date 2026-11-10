@@ -90,9 +90,38 @@ def _(BATCH_SIZE, NUM_WORKERS, TopKDataModule, datasets, k, lightning):
 
 
 @app.cell
+def _(datamodule):
+    from tqdm.auto import tqdm
+    dl = datamodule.val_dataloader()
+
+    gmm_thresholds = {
+        "beluga":  0.6662,
+        "forestelephants": 0.6464,
+        "giraffe": 0.7057,
+        "GZCD": 0.8078,
+        "lion": 0.7055,
+        "plainszebra": 0.8573,
+        "whaleshark": 0.6703,
+    }
+
+    total = 0
+    correct = 0
+    for batch in tqdm(dl):
+        for i in range(batch.num_graphs):
+            graph = batch.get_example(i)
+            dn = graph.dataset_name
+            total += graph.edge_index.shape[1]
+            correct += ((graph.edge_attr > gmm_thresholds[dn]) == graph.edge_y).sum()
+            # print(graph.edge_attr.min(), graph.edge_attr.max())
+
+    print(f"end=> total: {total}, correct: {correct}, acc: {correct/total}")
+    return
+
+
+@app.cell
 def _(datamodule, models, pd, trainer):
-    model_path = "logs/reranking_transfer/checkpoints/top1_acc-epoch=41-step=8610-top1_acc=0.731.ckpt"
-    best_model = models.RerankingModel.load_from_checkpoint(model_path)
+    model_path = "logs/edge_classifier/alpha/version_0/checkpoints/val_loss-epoch=58-step=8496-top1_acc=0.800.ckpt"
+    best_model = models.EdgeClassifier.load_from_checkpoint(model_path)
     trainer.test(best_model, datamodule)
     print("\n--- Baseline ---")
     trainer.test(best_model, datamodule)
