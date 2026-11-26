@@ -274,6 +274,7 @@ class EdgeUpdater(torch.nn.Module):
 
 import torchmetrics
 
+
 class EdgeClassifier(lightning.LightningModule):
     def __init__(self, input_size, hidden_size, output_size, num_layers, batch_size, lr, heads=1, note="", **kwargs):
         super().__init__()
@@ -336,10 +337,7 @@ class EdgeClassifier(lightning.LightningModule):
             graph = batch.get_example(i)
             pred = edge_out[edges_out_start : edges_out_start + graph.edge_index.shape[1]]
             # filter out edges connected to the query node
-            query_edge_mask = (
-                (graph.edge_index[0] == graph.query)
-                | (graph.edge_index[1] == graph.query)
-            )
+            query_edge_mask = (graph.edge_index[0] == graph.query) | (graph.edge_index[1] == graph.query)
             candidate_pred = pred[query_edge_mask]
             candidate_labels = graph.edge_y[query_edge_mask]
             edges_out_start += graph.edge_index.shape[1]
@@ -424,10 +422,7 @@ class EdgeClassifier(lightning.LightningModule):
             graph = batch.get_example(i)
             pred = edge_out[edges_out_start : edges_out_start + graph.edge_index.shape[1]]
             # filter out edges connected to the query node
-            query_edge_mask = (
-                (graph.edge_index[0] == graph.query)
-                | (graph.edge_index[1] == graph.query)
-            )
+            query_edge_mask = (graph.edge_index[0] == graph.query) | (graph.edge_index[1] == graph.query)
             candidate_pred = pred[query_edge_mask]
             candidate_labels = graph.edge_y[query_edge_mask]
             edges_out_start += graph.edge_index.shape[1]
@@ -456,19 +451,20 @@ class EdgeClassifier(lightning.LightningModule):
 
 
 class OneEdgeClassifier(lightning.LightningModule):
-    def __init__(self, in_channels, hidden_channels, output_size, num_layers, batch_size, lr, heads=1, note="", **kwargs):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers, batch_size, lr, edge_dim, edge_hidden_channels, heads=2, note="", **kwargs):
         super().__init__()
-        self.node_layers = torch.nn.ModuleList([GATv2Conv(in_channels, hidden_channels, concat=True, edge_dim=edge_dim, fill_value=torch.tensor(0.0))])
+        self.node_layers = torch.nn.ModuleList([GATv2Conv(in_channels, hidden_channels, concat=True, edge_dim=edge_dim, heads=heads, fill_value=torch.tensor(0.0))])
         self.edge_layers = torch.nn.ModuleList([EdgeUpdater(hidden_channels * 2 + edge_dim, edge_hidden_channels)])
 
         for _ in range(num_layers - 2):
-            self.node_layers.append(GATv2Conv(hidden_channels, hidden_channels, concat=True, edge_dim=edge_hidden_channels, fill_value=torch.tensor(0.0)))
+            self.node_layers.append(GATv2Conv(hidden_channels, hidden_channels, concat=True, edge_dim=edge_hidden_channels, heads=heads, fill_value=torch.tensor(0.0)))
             self.edge_layers.append(EdgeUpdater(hidden_channels * 2 + edge_hidden_channels, edge_hidden_channels))
 
-        self.node_layers.append(GATv2Conv(hidden_channels, out_channels, concat=False, edge_dim=edge_hidden_channels, fill_value=torch.tensor(0.0)))
+        self.node_layers.append(GATv2Conv(hidden_channels, out_channels, concat=False, edge_dim=edge_hidden_channels, heads=heads, fill_value=torch.tensor(0.0)))
         self.edge_layers.append(EdgeUpdater(out_channels * 2 + edge_hidden_channels, edge_hidden_channels))
-        
-        
+
+        self.classification = torch.nn.Linear(out_channels * 2 + edge_hidden_channels, 1)
+
         self.alpha = torch.nn.Parameter(torch.tensor(0.1))
         self.criterion = torch.nn.BCEWithLogitsLoss(pos_weight=torch.tensor(2.2464))
         # self.criterion = torch.nn.BCELoss()
@@ -479,15 +475,41 @@ class OneEdgeClassifier(lightning.LightningModule):
         self.save_hyperparameters()
 
     def forward(self, x, edge_index, edge_attr):
-        node_out = self.reduction(x)
-        node_out = self.gnn(node_out, edge_index, edge_attr)
+        node_out = x
+        edge_out = edge_attr
 
-        node_out_act = torch.relu(node_out)
+        if edge_out.ndim == 1:
+            edge_out = edge_out.unsqueeze(-1)
 
-        edge_feat = torch.cat([node_out_act[edge_index[0]], edge_attr, node_out_act[edge_index[1]]], dim=-1)
-        correction = self.edge_updater(edge_feat)
+        # run it through layers
+        for i in range(len(self.node_layers) - 1):
+            node_out = self.norms[i](node_out)
+            node_out = self.node_layers[i](node_out, edge_index, edge_attr=edge_out)
+            node_out = self.act_f(node_out)
+            edge_feat = torch.cat([node_out[edge_index[0]], edge_out, node_out[edge_index[1]]], dim=-1)
+            edge_out = self.edge_layers[i](edge_feat)
 
-        prior_logit = torch.logit(edge_attr.clamp(1e-4, 1 - 1e-4))
+        # last layers
+        node_out = self.node_layers[-1](node_out, edge_index, edge_attr=edge_out)
+        node_out_act = self.act_f(node_out)
+        edge_feat = torch.cat([node_out_act[edge_index[0]], edge_out, node_out_act[edge_index[1]]], dim=-1)
+        edge_out = self.edge_layers[-1](edge_feat)
+
+        # classify edges
+        # TODO make sure it is adapted for batches
+        te1, te2 = edge_index.target_edge_idx
+        edge_feat = torch.cat([node_out_act[edge_index[[te1,te2]][0]], edge_out[[te1,te2]], node_out_act[[te1,te2]][edge_index[1]]], dim=-1)
+        correction = self.classification(edge_feat)
+
+        # node_out = self.reduction(x)
+        # node_out = self.gnn(node_out, edge_index, edge_attr)
+
+        # node_out_act = torch.relu(node_out)
+
+        # edge_feat = torch.cat([node_out_act[edge_index[0]], edge_attr, node_out_act[edge_index[1]]], dim=-1)
+        # correction = self.edge_updater(edge_feat)
+
+        prior_logit = torch.logit(edge_attr[[te1,te2]].clamp(1e-4, 1 - 1e-4))
         return prior_logit + self.alpha * correction
         # sim_to_q = x[:, -2].reshape(-1, 1)
         # return edge_attr + self.alpha * edge_out
@@ -525,10 +547,7 @@ class OneEdgeClassifier(lightning.LightningModule):
             graph = batch.get_example(i)
             pred = edge_out[edges_out_start : edges_out_start + graph.edge_index.shape[1]]
             # filter out edges connected to the query node
-            query_edge_mask = (
-                (graph.edge_index[0] == graph.query)
-                | (graph.edge_index[1] == graph.query)
-            )
+            query_edge_mask = (graph.edge_index[0] == graph.query) | (graph.edge_index[1] == graph.query)
             candidate_pred = pred[query_edge_mask]
             candidate_labels = graph.edge_y[query_edge_mask]
             edges_out_start += graph.edge_index.shape[1]
@@ -613,10 +632,7 @@ class OneEdgeClassifier(lightning.LightningModule):
             graph = batch.get_example(i)
             pred = edge_out[edges_out_start : edges_out_start + graph.edge_index.shape[1]]
             # filter out edges connected to the query node
-            query_edge_mask = (
-                (graph.edge_index[0] == graph.query)
-                | (graph.edge_index[1] == graph.query)
-            )
+            query_edge_mask = (graph.edge_index[0] == graph.query) | (graph.edge_index[1] == graph.query)
             candidate_pred = pred[query_edge_mask]
             candidate_labels = graph.edge_y[query_edge_mask]
             edges_out_start += graph.edge_index.shape[1]
