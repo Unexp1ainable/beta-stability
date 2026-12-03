@@ -104,6 +104,7 @@ class AbstractTopKDataset(torch.utils.data.Dataset):
         self.simm = torch.mm(self.vec_norm, self.vec_norm.t())
         self.simm.fill_diagonal_(-2)
         self.ranks = self.simm.argsort(dim=1, descending=True)
+        self.ranks = self.ranks[:, :-1]
 
         self.simm.fill_diagonal_(0)
         self.simm = self.simm / 2 + 0.5
@@ -156,7 +157,7 @@ class TopKDataset(AbstractTopKDataset):
 
 
 class PairwiseTopKDataset(AbstractTopKDataset):
-    def __init__(self, embeddings, identities, local_k, dataset_name, is_in_train, k):
+    def __init__(self, embeddings, identities, k, dataset_name, is_in_train, local_k):
         super().__init__(embeddings, identities, k, dataset_name, is_in_train)
         self.local_k = local_k
 
@@ -165,7 +166,7 @@ class PairwiseTopKDataset(AbstractTopKDataset):
         q2 = self.ranks[q1, index % self.k].item()
         graph = create_graph_2node_2hop_recip(self.ranks, self.simm, q1, q2, self.local_k, self.identities)
         graph["dataset_name"] = self.dataset_name
-        is_in_train = self.is_in_train[q1] # eeh
+        is_in_train = self.is_in_train[q1]*2 + self.is_in_train[q1]  # eeh
         graph["in_train"] = is_in_train
         return graph
 
@@ -174,7 +175,7 @@ class PairwiseTopKDataset(AbstractTopKDataset):
 
 
 class TopKDataModule(lightning.LightningDataModule):
-    def __init__(self, dataset_names, k, num_workers, batch_size, dataset_class=TopKDataset):
+    def __init__(self, dataset_names, k, num_workers, batch_size, dataset_class=TopKDataset, dataset_kwargs={}):
         super().__init__()
         self.num_workers = num_workers
         self.batch_size = batch_size
@@ -200,9 +201,11 @@ class TopKDataModule(lightning.LightningDataModule):
             is_train_identity_val = np.isin(identities[val_mask], train_identities)
             is_train_identity_test = np.isin(identities[test_mask], train_identities)
 
-            topkdataset_train = dataset_class(embeddings[train_mask], identities[train_mask], k, dataset_name, np.ones_like(train_mask, dtype=bool))
-            topkdataset_val = dataset_class(embeddings[val_mask], identities[val_mask], k, dataset_name, is_train_identity_val)
-            topkdataset_test = dataset_class(embeddings[test_mask], identities[test_mask], k, dataset_name, is_train_identity_test)
+            topkdataset_train = dataset_class(
+                embeddings[train_mask], identities[train_mask], k or train_mask.sum() - 1, dataset_name, np.ones_like(train_mask, dtype=bool), **dataset_kwargs
+            )
+            topkdataset_val = dataset_class(embeddings[val_mask], identities[val_mask], k or val_mask.sum() - 1, dataset_name, is_train_identity_val, **dataset_kwargs)
+            topkdataset_test = dataset_class(embeddings[test_mask], identities[test_mask], k or test_mask.sum() - 1, dataset_name, is_train_identity_test, **dataset_kwargs)
 
             datasets_train.append(topkdataset_train)
             datasets_val.append(topkdataset_val)
@@ -212,14 +215,21 @@ class TopKDataModule(lightning.LightningDataModule):
         self.concat_val = torch.utils.data.ConcatDataset(datasets_val)
         self.concat_test = torch.utils.data.ConcatDataset(datasets_test)
 
+        self.dataloader_kwargs = {
+            "batch_size": self.batch_size,
+            "num_workers": self.num_workers,
+            "persistent_workers": True,
+            "pin_memory": True,
+        }
+
     def train_dataloader(self):
-        return DataLoader(self.concat_train, batch_size=self.batch_size, num_workers=self.num_workers, shuffle=True)
+        return DataLoader(self.concat_train, shuffle=True, **self.dataloader_kwargs)
 
     def val_dataloader(self):
-        return DataLoader(self.concat_val, batch_size=self.batch_size, num_workers=self.num_workers, shuffle=False)
+        return DataLoader(self.concat_val, shuffle=False, **self.dataloader_kwargs)
 
     def test_dataloader(self):
-        return DataLoader(self.concat_test, batch_size=self.batch_size, num_workers=self.num_workers, shuffle=False)
+        return DataLoader(self.concat_test, shuffle=False, **self.dataloader_kwargs)
 
     def get_rank_1_acc_test(self):
         total_in_cum = 0

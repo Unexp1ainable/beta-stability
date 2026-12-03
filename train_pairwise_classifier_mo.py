@@ -58,20 +58,49 @@ def _():
 
 @app.cell
 def _():
-    BATCH_SIZE = 64
-    NUM_WORKERS = 64
-    k = 10
+    BATCH_SIZE = 16384
+    NUM_WORKERS = 32
+    local_k = 10
 
     datasets = [
         "beluga",
         "forestelephants",
         "giraffe",
         "GZCD",
-        "lion",
-        "plainszebra",
-        "whaleshark",
+        #"lion",
+        #"plainszebra",
+        #"whaleshark",
     ]
-    return BATCH_SIZE, NUM_WORKERS, datasets, k
+    return BATCH_SIZE, NUM_WORKERS, datasets, local_k
+
+
+@app.cell
+def _():
+    # dts = [
+    #     "beluga",
+    #     "forestelephants",
+    #     "giraffe",
+    #     "GZCD",
+    #     "lion",
+    #     "plainszebra",
+    #     "whaleshark",
+    # ]
+    # dm = TopKDataModule(dts, None, NUM_WORKERS, BATCH_SIZE, PairwiseTopKDataset, dataset_kwargs={"local_k": 10})
+    # next(iter(dm.train_dataloader()))
+    return
+
+
+@app.cell
+def _():
+    # from tqdm.auto import tqdm
+    # pos, neg, total = 0, 0, 0
+    # for batch in tqdm(dm.train_dataloader()):
+    #     total += batch.edge_y[batch.target_edge_idx].numel()
+    #     pos += batch.edge_y[batch.target_edge_idx].sum().int().item()
+    #     neg += total - pos
+
+    # print(total, pos, neg,  neg / pos)
+    return
 
 
 @app.cell
@@ -82,32 +111,52 @@ def _(
     TensorBoardLogger,
     TopKDataModule,
     datasets,
-    k,
     lightning,
+    local_k,
     models,
 ):
     from data_utils import PairwiseTopKDataset
+    import torch
 
-    note = f"k{k}"
-    model_name = "alpha"
+    cuda_device = 0
+    torch.cuda.set_device(cuda_device)
 
-    datamodule = TopKDataModule(datasets, k, NUM_WORKERS, BATCH_SIZE, PairwiseTopKDataset)
+    note = f""
+    model_name = "gine"
+
+    datamodule = TopKDataModule(datasets, None, NUM_WORKERS, BATCH_SIZE, PairwiseTopKDataset, dataset_kwargs={"local_k": local_k})
     test_batch = next(iter(datamodule.val_dataloader()))
 
-    model = models.EdgeClassifier(
-        input_size=3,
-        hidden_size=32,
-        output_size=1,
+    # model = models.OneEdgeClassifier(
+    #     in_channels=1,
+    #     hidden_channels=16,
+    #     out_channels=1,
+    #     num_layers=2,
+    #     batch_size=BATCH_SIZE,
+    #     lr=0.005,
+    #     edge_dim=2,
+    #     edge_hidden_channels=16,
+    #     note=note,
+    #     k=local_k,
+    #     heads=1,
+    #     pos_weight=10
+    # )
+
+    model = models.OneEdgeClassifierGINE(
+        in_channels=1,
+        hidden_channels=16,
+        out_channels=1,
         num_layers=2,
         batch_size=BATCH_SIZE,
-        lr=0.001,
+        lr=0.005,
+        edge_dim=2,
+        edge_hidden_channels=16,
         note=note,
-        k=k,
-        heads=2,
-        datasets=datasets
+        k=local_k,
+        pos_weight=10
     )
 
-    model(test_batch.x, test_batch.edge_index, test_batch.edge_attr)
+    model(test_batch.x, test_batch.edge_index, test_batch.edge_attr, test_batch.target_edge_idx)
 
     val_loss_callback = ModelCheckpoint(
         save_top_k=2,
@@ -125,64 +174,57 @@ def _(
         save_last=False,
     )
 
-    top1acc_callback = ModelCheckpoint(
-        save_top_k=2,
-        filename="top1_acc-{epoch}-{step}-{top1_acc:.3f}",
-        monitor="top1_acc",
-        mode="max",
-        save_last=False,
-    )
-
     save_last_callback = ModelCheckpoint(filename="latest", save_top_k=1, mode="max", monitor="epoch")
 
     trainer = lightning.Trainer(
         accelerator="gpu",
-        devices=[1],
+        devices=[cuda_device],
         log_every_n_steps=1,
-        max_epochs=50,
+        max_epochs=100,
         accumulate_grad_batches=1,
         callbacks=[
             val_loss_callback,
             save_last_callback,
-            top1acc_callback,
+            # top1acc_callback,
             val_edge_acc_callback,
             # StochasticWeightAveraging(swa_lrs=1e-2)
             # EarlyStopping(monitor="val_loss", mode="min", patience=3, min_delta=0.01),
         ],
-        logger=TensorBoardLogger("logs/edge_classifier", name=model_name),
+        logger=TensorBoardLogger("logs/true_pairwise", name=model_name),
         # num_sanity_val_steps=0,
         # fast_dev_run=True
+        # profiler="simple"
     )
 
     ckpt_path = None
     if ckpt_path is None:
         trainer.validate(model, datamodule)
     trainer.fit(model, datamodule=datamodule, ckpt_path=ckpt_path)
-    return datamodule, top1acc_callback, trainer
+    return
 
 
 @app.cell
-def _(datamodule, models, top1acc_callback, trainer):
-    best_model = models.EdgeClassifier.load_from_checkpoint(top1acc_callback.best_model_path)
-    trainer.test(best_model, datamodule)
-    print("\n--- Baseline ---")
+def _():
+    # best_model = models.EdgeClassifier.load_from_checkpoint(top1acc_callback.best_model_path)
     # trainer.test(best_model, datamodule)
-    tr_model = best_model.get_test_results()
-    tr_rank1 = datamodule.get_rank_1_acc_test()
-    # tr_model["method"]="Model"
-    # tr_rank1["method"]="Baseline"
+    # print("\n--- Baseline ---")
+    # # trainer.test(best_model, datamodule)
+    # tr_model = best_model.get_test_results()
+    # tr_rank1 = datamodule.get_rank_1_acc_test()
+    # # tr_model["method"]="Model"
+    # # tr_rank1["method"]="Baseline"
 
-    print(f"Best model: {top1acc_callback.best_model_path}")
-    print(f"Alpha: {best_model.alpha}")
+    # print(f"Best model: {top1acc_callback.best_model_path}")
+    # print(f"Alpha: {best_model.alpha}")
 
-    # res = pd.concat([tr_model, tr_rank1], axis=0)
-    diff = tr_model - tr_rank1
+    # # res = pd.concat([tr_model, tr_rank1], axis=0)
+    # diff = tr_model - tr_rank1
 
-    import marimo as mo
+    # import marimo as mo
 
-    if mo.app_meta().mode == "script":
-        print(diff)
-    diff
+    # if mo.app_meta().mode == "script":
+    #     print(diff)
+    # diff
     return
 
 

@@ -17,50 +17,22 @@ def _():
     import models
     from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint, StochasticWeightAveraging
     from lightning.pytorch.loggers.tensorboard import TensorBoardLogger
+    import lightning
+    import pandas as pd
+    from data_utils import TopKDataModule
 
 
     logger = logging.getLogger("beta_stability")
     init_logger()
-
-
-    # embeddings = {}
-    # identities = {}
-    # uuids = {}
-    # for dataset_name in datasets:
-    #     es, us, ids = load_raw(dataset_name)
-    #     embeddings[dataset_name] = es
-    #     identities[dataset_name] = ids
-    #     uuids[dataset_name] = us
-    return (models,)
+    return TopKDataModule, models
 
 
 @app.cell
 def _():
-    return
-
-
-@app.cell
-def _():
-    from data_utils import TopKDataModule
-
-    return (TopKDataModule,)
-
-
-@app.cell
-def _():
-    import lightning
-    import pandas as pd
-
-
-
-    return lightning, pd
-
-
-@app.cell
-def _():
-    BATCH_SIZE = 64
-    NUM_WORKERS = 64
+    BATCH_SIZE = 16384
+    NUM_WORKERS = 32
     k = 10
+    cuda_device = 0
 
     datasets = [
         "beluga",
@@ -71,28 +43,22 @@ def _():
         "plainszebra",
         "whaleshark",
     ]
-    return BATCH_SIZE, NUM_WORKERS, datasets, k
+    return BATCH_SIZE, NUM_WORKERS, cuda_device, datasets
 
 
 @app.cell
-def _(BATCH_SIZE, NUM_WORKERS, TopKDataModule, datasets, k, lightning):
-
-    note = f"k{k}"
-    model_name = "first"
-
-    datamodule = TopKDataModule(datasets, k, NUM_WORKERS, BATCH_SIZE)
-
-    trainer = lightning.Trainer(
-        accelerator="gpu",
-        devices=[1],
-    )
-    return datamodule, trainer
-
-
-@app.cell
-def _(datamodule):
+def _(BATCH_SIZE, NUM_WORKERS, TopKDataModule, cuda_device, datasets):
+    from collections import defaultdict
+    from data_utils import PairwiseTopKDataset
     from tqdm.auto import tqdm
-    dl = datamodule.val_dataloader()
+    import torch
+
+    torch.cuda.set_device(cuda_device)
+
+
+    local_k = 10
+    datamodule = TopKDataModule(datasets, None, NUM_WORKERS, BATCH_SIZE, PairwiseTopKDataset, dataset_kwargs={"local_k": local_k})
+    dl : torch.utils.data.DataLoader = datamodule.test_dataloader()
 
     gmm_thresholds = {
         "beluga":  0.6662,
@@ -104,45 +70,88 @@ def _(datamodule):
         "whaleshark": 0.6703,
     }
 
-    total = 0
-    correct = 0
-    for batch in tqdm(dl):
-        for i in range(batch.num_graphs):
-            graph = batch.get_example(i)
-            dn = graph.dataset_name
-            total += graph.edge_index.shape[1]
-            correct += ((graph.edge_attr > gmm_thresholds[dn]) == graph.edge_y).sum()
-            # print(graph.edge_attr.min(), graph.edge_attr.max())
+    total = defaultdict(int)
+    correct = defaultdict(int)
+    # for batch in tqdm(dl0):
+    #     for i in range(batch.num_graphs):
+    #         graph = batch.get_example(i)
+    #         dn = graph.dataset_name
+    #         target_edges = graph.target_edge_idx
+    #         total[dn] += target_edges.numel()
+    #         correct[dn] += ((graph.edge_attr[target_edges][:,0] > gmm_thresholds[dn]) == graph.edge_y[target_edges].T).sum()
+    #         # print(graph.edge_attr.min(), graph.edge_attr.max())
+    for dataset in  dl.dataset.datasets:
+        simm_full = dataset.simm
+        ids = dataset.identities
+        dn = dataset.dataset_name
+        n = len(ids)
 
-    print(f"end=> total: {total}, correct: {correct}, acc: {correct/total}")
-    return
+        mask = ~torch.eye(n, dtype=torch.bool, device=simm_full.device)
+        simm = simm_full[mask].view(n, n - 1)
+        ids_eq_mat = torch.as_tensor(ids[:, None] == ids[None, :], device=simm_full.device)
+        ids_eq_mat_wd = ids_eq_mat[mask].view(n, n - 1)
+
+        correct[dn] = ((simm > gmm_thresholds[dn]) == ids_eq_mat_wd).sum()
+        total[dn] = simm.numel()
+        # print(f"baseline: total: {b_total * 2}, correct: {b_corr * 2}, acc: {b_corr / b_total}")
+
+    def print_results(totals, corrects):
+        for key in totals:
+            t = totals[key]
+            c = corrects[key]
+            print(f"{key:15s} | total: {t:7} | \tcorrect: {c:7} | \tacc: {c/t:.05f}")
+
+
+    return correct, defaultdict, dl, print_results, torch, total, tqdm
 
 
 @app.cell
-def _(datamodule, models, pd, trainer):
-    model_path = "logs/edge_classifier/alpha/version_0/checkpoints/val_loss-epoch=58-step=8496-top1_acc=0.800.ckpt"
-    best_model = models.EdgeClassifier.load_from_checkpoint(model_path)
-    trainer.test(best_model, datamodule)
-    print("\n--- Baseline ---")
-    trainer.test(best_model, datamodule)
-    tr_model = best_model.get_test_results()
-    tr_rank1 = datamodule.get_rank_1_acc_test()
-    diff = tr_model - tr_rank1
-    tr_model["method"]="Model"
-    tr_rank1["method"]="Baseline"
+def _(cuda_device, dl: "torch.utils.data.DataLoader", models, torch, tqdm):
+    model_path = "logs/true_pairwise/gine/version_1/checkpoints/val_loss-epoch=14-step=6300-top1_acc=0.000.ckpt"
+    device = f"cuda:{cuda_device}"
+    best_model = models.OneEdgeClassifierGINE.load_from_checkpoint(model_path, map_location=device)
 
-    print(f"Best model: {model_path}")
-    print(f"Alpha: {best_model.alpha}")
+    preds = []
+    targets = []
+    dataset_names = []
 
-    res = pd.concat([tr_model, tr_rank1], axis=0)
-    print(res)
-    res
-    return (diff,)
+    for batch in tqdm(iter(dl)):
+        batch = batch.to(device)
+        edge_out = best_model(batch.x, batch.edge_index, batch.edge_attr, batch.target_edge_idx)
+        pred = torch.sigmoid(edge_out)
+        tei = batch.target_edge_idx
+        target = batch.edge_y[tei]
+        dnames = batch.dataset_name
+        preds.append(pred.detach().cpu())
+        targets.append(target.detach().cpu())
+        dataset_names.append(dnames)
+    return dataset_names, preds, targets
 
 
 @app.cell
-def _(diff):
-    diff
+def _(dataset_names, defaultdict, preds, targets):
+    from tqdm.auto import trange
+    our_totals = defaultdict(int)
+    our_corr = defaultdict(int)
+
+    for i in trange(len(preds)):
+        # print(len(preds[i]), len(targets[i]), len(dataset_names[i]))
+        for j in range(len(preds[i])):
+            dn_o = dataset_names[i][j//2]
+            our_totals[dn_o] += 1
+            our_corr[dn_o] += ((preds[i][j] > 0.5) == targets[i][j]).item()
+    return our_corr, our_totals
+
+
+@app.cell
+def _(correct, our_corr, our_totals, print_results, total):
+    print("beta_stability")
+    print_results(total, correct)
+
+    # our_corr2 = {key: val.item() for key, val in our_corr.items()}
+
+    print("\nours")
+    print_results(our_totals, our_corr)
     return
 
 
