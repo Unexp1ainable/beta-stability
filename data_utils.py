@@ -10,7 +10,7 @@ from torch_geometric.loader import DataLoader
 import beta_stability.config as config_module
 from beta_stability.algorithm_preparation import prepare_common
 from beta_stability.data.io import load_pickle
-from graph_creation import create_graph_2hop_recip, create_graph_2node_2hop_recip
+from graph_creation import create_graph_2hop_recip, create_graph_2node_2hop_recip, create_graph_2node_2hop_fc
 
 gmm_thresholds = {
     "beluga": 0.6662,
@@ -96,7 +96,12 @@ class AbstractTopKDataset(torch.utils.data.Dataset):
         super().__init__()
         self.k = k
         self.embeddings = torch.tensor(embeddings)
-        self.identities = np.array(identities)
+        # if identities are not numeric, make them
+        if not np.issubdtype(identities.dtype, np.number):
+            unique_identities, numeric_identities = np.unique(identities, return_inverse=True)
+            identities = numeric_identities
+            self.unique_identities= unique_identities
+        self.identities = torch.tensor(identities)
         self.dataset_name = dataset_name
 
         self.stacked_embs = torch.stack(list(self.embeddings))
@@ -157,14 +162,15 @@ class TopKDataset(AbstractTopKDataset):
 
 
 class PairwiseTopKDataset(AbstractTopKDataset):
-    def __init__(self, embeddings, identities, k, dataset_name, is_in_train, local_k):
+    def __init__(self, embeddings, identities, k, dataset_name, is_in_train, local_k, constr_func=create_graph_2node_2hop_recip):
         super().__init__(embeddings, identities, k, dataset_name, is_in_train)
         self.local_k = local_k
+        self.constr_func = constr_func
 
     def __getitem__(self, index):
         q1 = index // self.k
         q2 = self.ranks[q1, index % self.k].item()
-        graph = create_graph_2node_2hop_recip(self.ranks, self.simm, q1, q2, self.local_k, self.identities)
+        graph = self.constr_func(self.ranks, self.simm, q1, q2, self.local_k, self.identities)
         graph["dataset_name"] = self.dataset_name
         is_in_train = self.is_in_train[q1]*2 + self.is_in_train[q1]  # eeh
         graph["in_train"] = is_in_train
