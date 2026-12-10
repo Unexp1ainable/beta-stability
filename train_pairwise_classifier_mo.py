@@ -58,17 +58,19 @@ def _():
 
 @app.cell
 def _():
-    BATCH_SIZE = 16384
+    BATCH_SIZE = 16384//4
     NUM_WORKERS = 32
-    local_k = 10
+    # BATCH_SIZE = 1024*4
+    # NUM_WORKERS = 0
+    local_k = 8
 
     datasets = [
         "beluga",
         "forestelephants",
         "giraffe",
         "GZCD",
-        #"lion",
-        #"plainszebra",
+        "lion",
+        "plainszebra",
         #"whaleshark",
     ]
     return BATCH_SIZE, NUM_WORKERS, datasets, local_k
@@ -115,46 +117,52 @@ def _(
     local_k,
     models,
 ):
+    from graph_creation import create_graph_2node_2hop_fc, create_graph_2node_2hop_recip
     from data_utils import PairwiseTopKDataset
     import torch
 
     cuda_device = 0
     torch.cuda.set_device(cuda_device)
 
-    note = f""
-    model_name = "gine"
+    note = f"accumulate 8 batches, gat_one_fc, limited 0.2"
+    model_name = "bar_whaleshark"
 
-    datamodule = TopKDataModule(datasets, None, NUM_WORKERS, BATCH_SIZE, PairwiseTopKDataset, dataset_kwargs={"local_k": local_k})
+    datamodule = TopKDataModule(datasets, None, NUM_WORKERS, BATCH_SIZE, PairwiseTopKDataset, dataset_kwargs={"local_k": local_k, "constr_func": create_graph_2node_2hop_fc})
+
+
     test_batch = next(iter(datamodule.val_dataloader()))
 
-    # model = models.OneEdgeClassifier(
-    #     in_channels=1,
-    #     hidden_channels=16,
-    #     out_channels=1,
-    #     num_layers=2,
-    #     batch_size=BATCH_SIZE,
-    #     lr=0.005,
-    #     edge_dim=2,
-    #     edge_hidden_channels=16,
-    #     note=note,
-    #     k=local_k,
-    #     heads=1,
-    #     pos_weight=10
-    # )
+    # import sys
+    # sys.exit()
 
-    model = models.OneEdgeClassifierGINE(
-        in_channels=1,
+    model = models.OneEdgeClassifier(
+        in_channels=test_batch.x.shape[1],
         hidden_channels=16,
         out_channels=1,
         num_layers=2,
         batch_size=BATCH_SIZE,
-        lr=0.005,
-        edge_dim=2,
+        lr=0.001,
+        edge_dim=test_batch.edge_attr.shape[1],
         edge_hidden_channels=16,
         note=note,
         k=local_k,
-        pos_weight=10
+        heads=1,
+        pos_weight=3
     )
+
+    # model = models.OneEdgeClassifierGINE(
+    #     in_channels=test_batch.x.shape[1],
+    #     hidden_channels=16,
+    #     out_channels=1,
+    #     num_layers=2,
+    #     batch_size=BATCH_SIZE,
+    #     lr=0.001,
+    #     edge_dim=test_batch.edge_attr.shape[1],
+    #     edge_hidden_channels=16,
+    #     note=note,
+    #     k=local_k,
+    #     pos_weight=3
+    # )
 
     model(test_batch.x, test_batch.edge_index, test_batch.edge_attr, test_batch.target_edge_idx)
 
@@ -174,26 +182,36 @@ def _(
         save_last=False,
     )
 
+    val_f1_callback = ModelCheckpoint(
+        save_top_k=2,
+        filename="val_f1-{epoch}-{step}-{val_f1:.3f}",
+        monitor="val_f1",
+        mode="max",
+        save_last=False,
+    )
+
     save_last_callback = ModelCheckpoint(filename="latest", save_top_k=1, mode="max", monitor="epoch")
 
     trainer = lightning.Trainer(
         accelerator="gpu",
         devices=[cuda_device],
         log_every_n_steps=1,
-        max_epochs=100,
-        accumulate_grad_batches=1,
+        max_epochs=40,
+        accumulate_grad_batches=8,
         callbacks=[
             val_loss_callback,
             save_last_callback,
             # top1acc_callback,
             val_edge_acc_callback,
+            val_f1_callback,
             # StochasticWeightAveraging(swa_lrs=1e-2)
             # EarlyStopping(monitor="val_loss", mode="min", patience=3, min_delta=0.01),
         ],
         logger=TensorBoardLogger("logs/true_pairwise", name=model_name),
         # num_sanity_val_steps=0,
         # fast_dev_run=True
-        # profiler="simple"
+        # profiler="simple",
+        limit_train_batches=0.1
     )
 
     ckpt_path = None
