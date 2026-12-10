@@ -1,12 +1,17 @@
 import gc
-from torch_geometric.nn.conv import GATv2Conv, GINEConv
 from collections import defaultdict
-import torch
-from torch_geometric.utils import scatter
-from torch_geometric.nn.models import GAT
+
 import lightning
-from torch_geometric.data import Batch
+import matplotlib.pyplot as plt
 import pandas as pd
+import torch
+import torch.nn.functional as F
+import torchmetrics
+from torch_geometric.data import Batch
+from torch_geometric.nn.conv import GATv2Conv, GINEConv
+from torch_geometric.nn.models import GAT
+from torch_geometric.utils import scatter
+from torchmetrics.functional.classification import binary_accuracy, binary_confusion_matrix
 
 
 class ListwiseLoss(torch.nn.Module):
@@ -146,9 +151,6 @@ class RerankingModel(lightning.LightningModule):
         self.im_test_results = defaultdict(IntermediateTestResults)
 
     def on_test_epoch_end(self):
-        # self.top1acc_in_train = self.corr_in_train / self.in_train_count if self.in_train_count > 0 else 0.0
-        # self.top1acc_out_train = self.corr_out_train / self.out_train_count if self.out_train_count > 0 else 0.0
-        # self.top1acc = (self.corr_in_train + self.corr_out_train) / (self.in_train_count + self.out_train_count)
         self.test_results = {}
         for dataset_name in self.im_test_results:
             im_results = self.im_test_results[dataset_name]
@@ -221,42 +223,6 @@ class RerankingModel(lightning.LightningModule):
         return optimizer
 
 
-# class ListwiseLossEdges(torch.nn.Module):
-#     def __init__(self, temperature=1.0, mode="sum"):
-#         super().__init__()
-#         self.temperature = temperature
-#         self.mode = mode
-
-#     def forward(self, scores, batch):
-#         s = scores.view(-1) / self.temperature
-#         ptr = batch.ptr
-#         is_query = torch.zeros_like(batch.batch, dtype=torch.bool)
-#         is_query[ptr[:-1] + batch.query] = True  # query is NOT a candidate
-#         cand = ~is_query
-#         pos = cand & (batch.y.view(-1) > 0.5)
-#         g = batch.batch
-#         B = batch.num_graphs
-#         NEG = -1e9
-
-#         def graph_lse(x):  # per-graph logsumexp
-#             m = scatter(x, g, dim=0, dim_size=B, reduce="max")
-#             e = torch.exp(x - m[g])
-#             return torch.log(scatter(e, g, dim=0, dim_size=B, reduce="sum")) + m
-
-#         lse_all = graph_lse(s.masked_fill(~cand, NEG))
-#         has_pos = scatter(pos.float(), g, dim=0, dim_size=B, reduce="sum") > 0
-
-#         if self.mode == "sum":  # -log sum_p p_p
-#             lse_pos = graph_lse(s.masked_fill(~pos, NEG))
-#             loss = lse_all - lse_pos
-#         else:  # mean over positives of -log p_p
-#             per_node = (lse_all[g] - s) * pos
-#             n_pos = scatter(pos.float(), g, dim=0, dim_size=B, reduce="sum").clamp(min=1)
-#             loss = scatter(per_node, g, dim=0, dim_size=B, reduce="sum") / n_pos
-
-#         return loss[has_pos].mean()  # skip graphs with no positive
-
-
 class EdgeUpdater(torch.nn.Module):
     """A neural network module for updating edge features in a graph neural network."""
 
@@ -273,9 +239,6 @@ class EdgeUpdater(torch.nn.Module):
         return self.lin(x)
 
 
-import torchmetrics
-
-
 class EdgeClassifier(lightning.LightningModule):
     def __init__(self, input_size, hidden_size, output_size, num_layers, batch_size, lr, heads=1, note="", **kwargs):
         super().__init__()
@@ -284,8 +247,6 @@ class EdgeClassifier(lightning.LightningModule):
         self.edge_updater = EdgeUpdater(hidden_size * 2 + 1, output_size)
         self.alpha = torch.nn.Parameter(torch.tensor(0.1))
         self.criterion = torch.nn.BCEWithLogitsLoss(pos_weight=torch.tensor(2.2464))
-        # self.criterion = torch.nn.BCELoss()
-        # self.criterion = ListwiseLoss(mode="sum")
         self.batch_size = batch_size
         self.lr = lr
 
@@ -377,83 +338,10 @@ class EdgeClassifier(lightning.LightningModule):
         top5acc = (corr5_in_train + corr5_out_train) / (in_train_count + out_train_count)
         self.log("top5_acc", top5acc, on_step=True, on_epoch=True, prog_bar=False, logger=True, batch_size=self.batch_size)
 
-    def on_test_epoch_start(self):
-        self.im_test_results = defaultdict(IntermediateTestResults)
-
-    def on_test_epoch_end(self):
-        # self.top1acc_in_train = self.corr_in_train / self.in_train_count if self.in_train_count > 0 else 0.0
-        # self.top1acc_out_train = self.corr_out_train / self.out_train_count if self.out_train_count > 0 else 0.0
-        # self.top1acc = (self.corr_in_train + self.corr_out_train) / (self.in_train_count + self.out_train_count)
-        self.test_results = {}
-        for dataset_name in self.im_test_results:
-            im_results = self.im_test_results[dataset_name]
-            self.test_results[dataset_name] = {
-                "Top1-acc": (im_results.corr_in_train + im_results.corr_out_train) / (im_results.in_train_count + im_results.out_train_count),
-                "Top1-acc-IT": im_results.corr_in_train / im_results.in_train_count if im_results.in_train_count > 0 else 0.0,
-                "Top1-acc-OT": im_results.corr_out_train / im_results.out_train_count if im_results.out_train_count > 0 else 0.0,
-                "Top5-acc": (im_results.corr5_in_train + im_results.corr5_out_train) / (im_results.in_train_count + im_results.out_train_count),
-                "Top5-acc-IT": im_results.corr5_in_train / im_results.in_train_count if im_results.in_train_count > 0 else 0.0,
-                "Top5-acc-OT": im_results.corr5_out_train / im_results.out_train_count if im_results.out_train_count > 0 else 0.0,
-            }
-
-        tr_values = self.im_test_results.values()
-        total_samples_in = sum(im_results.in_train_count for im_results in tr_values)
-        total_samples_out = sum(im_results.out_train_count for im_results in tr_values)
-        self.test_results["Cumulative"] = {
-            "Top1-acc-IT": sum(im_results.corr_in_train for im_results in tr_values) / total_samples_in if total_samples_in > 0 else 0.0,
-            "Top1-acc-OT": sum(im_results.corr_out_train for im_results in tr_values) / total_samples_out if total_samples_out > 0 else 0.0,
-            "Top1-acc": (sum(im_results.corr_in_train for im_results in tr_values) + sum(im_results.corr_out_train for im_results in tr_values))
-            / (total_samples_in + total_samples_out),
-            "Top5-acc-IT": sum(im_results.corr5_in_train for im_results in tr_values) / total_samples_in if total_samples_in > 0 else 0.0,
-            "Top5-acc-OT": sum(im_results.corr5_out_train for im_results in tr_values) / total_samples_out if total_samples_out > 0 else 0.0,
-            "Top5-acc": (sum(im_results.corr5_in_train for im_results in tr_values) + sum(im_results.corr5_out_train for im_results in tr_values))
-            / (total_samples_in + total_samples_out),
-        }
-        self.test_results = pd.DataFrame(self.test_results)
-
-    def get_test_results(self):
-        return self.test_results
-
-    def test_step(self, batch: Batch, batch_idx):
-        edge_out = self.forward(batch.x, batch.edge_index, batch.edge_attr)
-        edge_out = torch.sigmoid(edge_out)
-
-        edges_out_start = 0
-        for i in range(batch.num_graphs):
-            graph = batch.get_example(i)
-            pred = edge_out[edges_out_start : edges_out_start + graph.edge_index.shape[1]]
-            # filter out edges connected to the query node
-            query_edge_mask = (graph.edge_index[0] == graph.query) | (graph.edge_index[1] == graph.query)
-            candidate_pred = pred[query_edge_mask]
-            candidate_labels = graph.edge_y[query_edge_mask]
-            edges_out_start += graph.edge_index.shape[1]
-            top_pred = torch.argmax(candidate_pred)
-            correct = bool(candidate_labels[top_pred].item())
-
-            top5_pred = candidate_pred.ravel().topk(min(5, candidate_pred.numel())).indices
-            correct_top5 = bool(candidate_labels[top5_pred].any().item())
-
-            if graph.in_train:
-                self.im_test_results[graph.dataset_name].in_train_count += 1
-                if correct:
-                    self.im_test_results[graph.dataset_name].corr_in_train += 1
-                if correct_top5:
-                    self.im_test_results[graph.dataset_name].corr5_in_train += 1
-            else:
-                self.im_test_results[graph.dataset_name].out_train_count += 1
-                if correct:
-                    self.im_test_results[graph.dataset_name].corr_out_train += 1
-                if correct_top5:
-                    self.im_test_results[graph.dataset_name].corr5_out_train += 1
-
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(self.parameters(), lr=self.lr)
         return optimizer
 
-
-import torch.nn.functional as F
-from torchmetrics.functional.classification import binary_accuracy, binary_confusion_matrix
-import matplotlib.pyplot as plt
 
 class OneEdgeClassifier(lightning.LightningModule):
     def __init__(
@@ -475,8 +363,6 @@ class OneEdgeClassifier(lightning.LightningModule):
 
         self.alpha = torch.nn.Parameter(torch.tensor(0.1))
         self.criterion = torch.nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight))
-        # self.criterion = torch.nn.BCELoss()
-        # self.criterion = ListwiseLoss(mode="sum")
         self.batch_size = batch_size
         self.lr = lr
         self.val_preds = []
@@ -538,7 +424,7 @@ class OneEdgeClassifier(lightning.LightningModule):
 
         self.val_preds.append(edge_pred.detach())
         self.val_targets.append(target.detach().int())
-   
+
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(self.parameters(), lr=self.lr)
         return optimizer
@@ -549,7 +435,6 @@ class OneEdgeClassifier(lightning.LightningModule):
 
         preds = torch.cat(self.val_preds)
         targets = torch.cat(self.val_targets)
-        cm = binary_confusion_matrix(preds, targets).detach().cpu().numpy().astype(float)
         cm = binary_confusion_matrix(preds, targets).detach().cpu().numpy().astype(float)
         tn, fp, fn, tp = cm.flatten()
         f1 = 2 * tp / (2 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else 0.0
@@ -596,12 +481,10 @@ class OneEdgeClassifier(lightning.LightningModule):
         return super().on_train_epoch_end()
 
 
-
 class OneEdgeClassifierGINE(lightning.LightningModule):
-    def __init__(
-        self, in_channels, hidden_channels, out_channels, num_layers, batch_size, lr, edge_dim, edge_hidden_channels, activation="mish", pos_weight=1, note="", **kwargs
-    ):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers, batch_size, lr, edge_dim, edge_hidden_channels, activation="mish", pos_weight=1, note="", **kwargs):
         super().__init__()
+
         def get_gine_nn(in_channels, hidden_channels):
             return torch.nn.Sequential(
                 torch.nn.Linear(in_channels, hidden_channels),
@@ -688,7 +571,7 @@ class OneEdgeClassifierGINE(lightning.LightningModule):
 
         self.val_preds.append(edge_pred.detach())
         self.val_targets.append(target.detach().int())
-   
+
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(self.parameters(), lr=self.lr)
         return optimizer
@@ -710,7 +593,6 @@ class OneEdgeClassifierGINE(lightning.LightningModule):
         fn /= fntp
         tp /= fntp
         cm = torch.tensor([[tn, fp], [fn, tp]])
-
 
         self.log("val_tp", tp, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
         self.log("val_fp", fp, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
@@ -746,12 +628,10 @@ class OneEdgeClassifierGINE(lightning.LightningModule):
         return super().on_train_epoch_end()
 
 
-
 class AllEdgeClassifierGINE(lightning.LightningModule):
-    def __init__(
-        self, in_channels, hidden_channels, out_channels, num_layers, batch_size, lr, edge_dim, edge_hidden_channels, activation="mish", pos_weight=1, note="", **kwargs
-    ):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers, batch_size, lr, edge_dim, edge_hidden_channels, activation="mish", pos_weight=1, note="", **kwargs):
         super().__init__()
+
         def get_gine_nn(in_channels, hidden_channels):
             return torch.nn.Sequential(
                 torch.nn.Linear(in_channels, hidden_channels),
@@ -840,7 +720,7 @@ class AllEdgeClassifierGINE(lightning.LightningModule):
         selected_target = target[target_edge_idxs]
         self.val_preds.append(selected_edge_pred.detach())
         self.val_targets.append(selected_target.detach().int())
-   
+
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(self.parameters(), lr=self.lr)
         return optimizer
@@ -896,4 +776,3 @@ class AllEdgeClassifierGINE(lightning.LightningModule):
         torch.cuda.empty_cache()
         gc.collect()
         return super().on_train_epoch_end()
-
