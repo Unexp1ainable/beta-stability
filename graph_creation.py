@@ -5,6 +5,27 @@ from torch_geometric.utils import to_undirected
 
 
 def create_graph_2hop_recip(ranks, simm, q, k, identities, embeddings):
+    """Build an undirected 2-hop nearest-neighbor graph rooted at ``q``.
+
+    The graph includes edges from ``q`` to its top-``k`` neighbors and from
+    each of those neighbors to its own top-``k`` neighbors. Node IDs are
+    remapped to graph-local indices. Node features indicate reciprocity with
+    ``q``, embedding similarity to ``q``, and whether the node is ``q``.
+
+    Args:
+        ranks: Ranked neighbor indices for each node. Must ensure that ``q`` is not ranked.
+        simm: Pairwise similarity matrix used for edge attributes.
+        q: Index of the query node.
+        k: Number of ranked neighbors to include at each hop.
+        identities: Identity label for each node.
+        embeddings: Node embeddings used to compute similarity to ``q``.
+
+    Returns:
+        A PyG ``Data`` graph with node features, undirected edges, edge
+        similarities, query-relative node labels, edge labels, and the
+        query's graph-local index.
+    """
+
     one_hop = ranks[q, :k]
     two_hop = ranks[one_hop, :k]
 
@@ -13,30 +34,36 @@ def create_graph_2hop_recip(ranks, simm, q, k, identities, embeddings):
     edge_index = torch.stack([source_nodes, dst_nodes])
     node_ids, edge_index = torch.unique(edge_index, sorted=True, return_inverse=True)
     remapped_query_node = torch.where(node_ids == q)[0].item()
-    # numnodes = node_ids.numel() + 1
-    # nodes = torch.arange(0, numnodes, dtype=torch.int64)
     edge_attr = simm[source_nodes, dst_nodes][:, None]
     y = torch.tensor(identities[q] == identities[node_ids]).reshape(-1, 1).to(torch.float32)
 
-    # emb = torch.nn.functional.normalize(embeddings, dim=1)
     emb = embeddings
     sim_to_q = emb[node_ids] @ emb[q]  # (N,)
     is_reciprocal = (ranks[node_ids, :k] == q).any(dim=1).to(torch.float32)
     is_reciprocal[node_ids == q] = 1.0
     is_query = (node_ids == q).float()
-    # similarity to the own nns?
-    # rank_feat = torch.zeros(len(node_ids));
     x = torch.cat([is_reciprocal[:, None], sim_to_q[:, None], is_query[:, None]], dim=1)
     edge_index, edge_attr = to_undirected(edge_index, edge_attr, reduce="max")
     edge_y = torch.from_numpy(identities[node_ids[edge_index[0]]] == identities[node_ids[edge_index[1]]]).float().reshape(-1, 1)
-
-    # y = torch.cat([torch.tensor([1]), y]).reshape(-1, 1).to(torch.float32)
 
     graph = Data(x, edge_index, edge_attr, y, query=remapped_query_node, edge_y=edge_y)
     return graph
 
 
 def to_undirected_forgiving(ei, ea):
+    """Make an edge list undirected while dropping loops and duplicate pairs.
+
+    For each unordered node pair, the last occurrence in ``ei`` is retained;
+    its edge attributes are then assigned to both edge directions.
+
+    Args:
+        ei: Edge indices with shape ``[2, num_edges]``.
+        ea: Edge attributes with one row per edge.
+
+    Returns:
+        The undirected edge indices and corresponding attributes. If all edges
+        are self-loops, returns the empty filtered tensors.
+    """
     if ea.dim() == 1:
         ea = ea.unsqueeze(1)
 
@@ -64,15 +91,41 @@ def to_undirected_forgiving(ei, ea):
 
     return torch.cat((ei, ei.flip(0)), dim=1), torch.cat((ea, ea), dim=0)
 
-
 class PairwiseGraphData(Data):
+    """PyG graph data that batches target edge indices by edge count."""
+
     def __inc__(self, key, value, *args, **kwargs):
+        """Return the batching offset for an attribute.
+
+        ``target_edge_idx`` contains edge positions, so its offset is the
+        number of edges in this graph; other attributes use PyG's default.
+        """
         if key == "target_edge_idx":
             return self.num_edges
         return super().__inc__(key, value, *args, **kwargs)
 
 
 def create_graph_2node_2hop_recip(ranks, simm, q1, q2, k, identities):
+    """Build a reciprocal 2-hop graph around a pair of query nodes.
+
+    Each query's top-``k`` neighborhood and the neighbors' top-``k`` lists
+    contribute edges, excluding the other query from the 1-hop neighborhood.
+    A direct edge between the queries is also added. Node IDs are remapped to
+    graph-local indices, then the graph is made undirected.
+
+    Args:
+        ranks: Ranked neighbor indices for each node. Must ensure that ``q`` is not ranked.
+        simm: Pairwise similarity matrix used for edge attributes.
+        q1: Index of the first query node.
+        q2: Index of the second, distinct query node.
+        k: Number of ranked neighbors to include at each hop.
+        identities: Identity label for each node, used to create edge labels.
+
+    Returns:
+        A ``PairwiseGraphData`` graph with a query-node indicator feature,
+        edge similarities and reciprocity features, identity-match edge
+        labels, and indices for the two directions of the query edge.
+    """
     assert q1 != q2
     edge_indices = []
     reciprocity_flags = []
@@ -121,6 +174,25 @@ def create_graph_2node_2hop_recip(ranks, simm, q1, q2, k, identities):
 
 
 def create_graph_2node_2hop_fc(ranks, simm, q1, q2, k, identities):
+    """Build a fully connected graph over two queries and their 2-hop nodes.
+
+    The node set contains both query nodes and the top-``k`` neighbors and
+    second-hop neighbors of each query. Every distinct node pair is connected
+    in both directions.
+
+    Args:
+        ranks: Ranked neighbor indices for each node. Must ensure that ``q`` is not ranked.
+        simm: Pairwise similarity matrix used for edge attributes.
+        q1: Index of the first query node.
+        q2: Index of the second, distinct query node.
+        k: Number of ranked neighbors to include at each hop.
+        identities: Identity label for each node, used to create edge labels.
+
+    Returns:
+        A ``PairwiseGraphData`` graph with a query-node indicator feature,
+        similarity edge attributes, identity-match edge labels, and indices
+        for both directions of the query edge.
+    """
     assert q1 != q2
     # get neighborhood of both query nodes
     nodes2include = [torch.tensor([q1]), torch.tensor([q2])]
@@ -137,18 +209,11 @@ def create_graph_2node_2hop_fc(ranks, simm, q1, q2, k, identities):
     source_nodes = node_ids[edge_index[0]]
     dst_nodes = node_ids[edge_index[1]]
 
-    # reciprocity_flags = (ranks[source_nodes, :k] == dst_nodes[:, None]).any(dim=1) & (ranks[dst_nodes, :k] == source_nodes[:, None]).any(dim=1)
-
     simms = simm[source_nodes, dst_nodes][:, None]
     edge_attr = torch.cat([simms], dim=1)
     y = torch.ones((len(node_ids), 1), dtype=torch.float32)
     is_query = ((node_ids == q1) | (node_ids == q2)).float()
-    # edge_index, edge_attr = to_undirected(edge_index, edge_attr)
     edge_y = (identities[source_nodes] == identities[dst_nodes]).float().reshape(-1, 1)
-    # node_labels = identities[node_ids]
-    # edge_y = (
-    #     node_labels[edge_index[0]] == node_labels[edge_index[1]]
-    # ).to(torch.float32).unsqueeze(1)
 
     edge_index = torch.cat((edge_index, edge_index.flip(0)), dim=1)
     edge_attr = torch.cat((edge_attr, edge_attr))
