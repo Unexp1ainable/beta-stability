@@ -29,10 +29,10 @@ def _():
 
 @app.cell
 def _():
-    BATCH_SIZE = 16384//16
+    BATCH_SIZE = 16384//4
     NUM_WORKERS = 32
     k = 10
-    cuda_device = 0
+    cuda_device = 1
 
     datasets = [
         "beluga",
@@ -138,9 +138,9 @@ def _(BATCH_SIZE, NUM_WORKERS, TopKDataModule, cuda_device, datasets):
 
 @app.cell
 def _(cuda_device, dl: "torch.utils.data.DataLoader", models, torch, tqdm):
-    model_path = "logs/true_pairwise/bar_whaleshark/version_5/checkpoints/val_f1-epoch=4-step=760-val_f1=0.823.ckpt"
+    model_path = "logs/true_pairwise/bar_whaleshark/version_1/checkpoints/val_f1-epoch=9-step=1520-val_f1=0.900.ckpt"
     device = f"cuda:{cuda_device}"
-    best_model = models.OneEdgeClassifier.load_from_checkpoint(model_path, map_location=device).eval()
+    best_model = models.OneEdgeClassifierGINE.load_from_checkpoint(model_path, map_location=device).eval()
 
     preds = []
     targets = []
@@ -200,12 +200,13 @@ def _(fn_b, fn_o, fp_b, fp_o, get_df, tn_b, tn_o, tp_b, tp_o):
 
     diff = df_o.set_index("dataset").subtract(df_b.set_index("dataset"))
     diff
-    return
+    return (diff,)
 
 
 @app.cell
-def _(tn_o):
-    tn_o
+def _(diff):
+    diff.drop(columns=["total", "tp", "fp", "tn", "fn"])
+    diff.loc[:, ["accuracy", "precision", "recall", "f1"]].style.format("{:.4f}")
     return
 
 
