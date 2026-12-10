@@ -550,8 +550,17 @@ class OneEdgeClassifier(lightning.LightningModule):
         preds = torch.cat(self.val_preds)
         targets = torch.cat(self.val_targets)
         cm = binary_confusion_matrix(preds, targets).detach().cpu().numpy().astype(float)
-        cm = cm / max(len(preds), 1)
+        cm = binary_confusion_matrix(preds, targets).detach().cpu().numpy().astype(float)
         tn, fp, fn, tp = cm.flatten()
+        f1 = 2 * tp / (2 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else 0.0
+        self.log("val_f1", f1, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
+        tnfp = tn + fp
+        fntp = fn + tp
+        tn /= tnfp
+        fp /= tnfp
+        fn /= fntp
+        tp /= fntp
+        cm = torch.tensor([[tn, fp], [fn, tp]])
 
         self.log("val_tp", tp, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
         self.log("val_fp", fp, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
@@ -691,8 +700,17 @@ class OneEdgeClassifierGINE(lightning.LightningModule):
         preds = torch.cat(self.val_preds)
         targets = torch.cat(self.val_targets)
         cm = binary_confusion_matrix(preds, targets).detach().cpu().numpy().astype(float)
-        cm = cm / max(len(preds), 1)
         tn, fp, fn, tp = cm.flatten()
+        f1 = 2 * tp / (2 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else 0.0
+        self.log("val_f1", f1, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
+        tnfp = tn + fp
+        fntp = fn + tp
+        tn /= tnfp
+        fp /= tnfp
+        fn /= fntp
+        tp /= fntp
+        cm = torch.tensor([[tn, fp], [fn, tp]])
+
 
         self.log("val_tp", tp, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
         self.log("val_fp", fp, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
@@ -726,3 +744,156 @@ class OneEdgeClassifierGINE(lightning.LightningModule):
         torch.cuda.empty_cache()
         gc.collect()
         return super().on_train_epoch_end()
+
+
+
+class AllEdgeClassifierGINE(lightning.LightningModule):
+    def __init__(
+        self, in_channels, hidden_channels, out_channels, num_layers, batch_size, lr, edge_dim, edge_hidden_channels, activation="mish", pos_weight=1, note="", **kwargs
+    ):
+        super().__init__()
+        def get_gine_nn(in_channels, hidden_channels):
+            return torch.nn.Sequential(
+                torch.nn.Linear(in_channels, hidden_channels),
+                torch.nn.ReLU(),
+                torch.nn.Linear(hidden_channels, hidden_channels),
+            )
+
+        # self.node_layers = torch.nn.ModuleList([GINEConv(in_channels, hidden_channels, concat=True, edge_dim=edge_dim, heads=heads, fill_value=torch.tensor(0.0))])
+        self.node_layers = torch.nn.ModuleList([GINEConv(get_gine_nn(in_channels, hidden_channels), edge_dim=edge_dim)])
+        self.edge_layers = torch.nn.ModuleList([EdgeUpdater(hidden_channels * 2 + edge_dim, edge_hidden_channels)])
+
+        for _ in range(num_layers - 2):
+            self.node_layers.append(GINEConv(get_gine_nn(hidden_channels, hidden_channels), edge_dim=edge_hidden_channels))
+            self.edge_layers.append(EdgeUpdater(hidden_channels * 2 + edge_hidden_channels, edge_hidden_channels))
+
+        self.node_layers.append(GINEConv(get_gine_nn(hidden_channels, hidden_channels), edge_dim=edge_hidden_channels))
+        self.edge_layers.append(EdgeUpdater(hidden_channels * 2 + edge_hidden_channels, edge_hidden_channels))
+
+        self.classification = torch.nn.Linear(hidden_channels * 2 + edge_hidden_channels, out_channels)
+        self.act_f = F.relu if activation == "relu" else F.mish
+
+        self.alpha = torch.nn.Parameter(torch.tensor(0.1))
+        self.criterion = torch.nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight))
+        # self.criterion = torch.nn.BCELoss()
+        # self.criterion = ListwiseLoss(mode="sum")
+        self.batch_size = batch_size
+        self.lr = lr
+        self.val_preds = []
+        self.val_targets = []
+
+        self.save_hyperparameters()
+
+    def forward(self, x, edge_index, edge_attr, target_edge_idxs):
+        node_out = x
+        edge_out = edge_attr
+
+        if edge_out.ndim == 1:
+            edge_out = edge_out.unsqueeze(-1)
+
+        # run it through layers
+        for i in range(len(self.node_layers) - 1):
+            node_out = self.node_layers[i](node_out, edge_index, edge_attr=edge_out)
+            node_out = self.act_f(node_out)
+            edge_feat = torch.cat([node_out[edge_index[0]], edge_out, node_out[edge_index[1]]], dim=-1)
+            edge_out = self.edge_layers[i](edge_feat)
+
+        # last layers
+        node_out = self.node_layers[-1](node_out, edge_index, edge_attr=edge_out)
+        node_out_act = self.act_f(node_out)
+        edge_feat = torch.cat([node_out_act[edge_index[0]], edge_out, node_out_act[edge_index[1]]], dim=-1)
+        edge_out = self.edge_layers[-1](edge_feat)
+
+        # classify edges
+        edge_feat = torch.cat([node_out_act[edge_index[0]], edge_out, node_out_act[edge_index[1]]], dim=-1)
+        correction = self.classification(edge_feat)
+
+        prior_logit = torch.logit(edge_attr.mean(dim=1).clamp(1e-4, 1 - 1e-4)).reshape(-1, 1)
+        return prior_logit + self.alpha * correction.reshape(-1, 1)
+
+    def training_step(self, batch: Batch, batch_idx):
+        target_edge_idxs = batch.target_edge_idx
+
+        edge_out = self.forward(batch.x, batch.edge_index, batch.edge_attr, target_edge_idxs)
+        loss = self.criterion(edge_out, batch.edge_y)
+        self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True, batch_size=self.batch_size)
+        return loss
+
+    def validation_step(self, batch: Batch, batch_idx):
+        target_edge_idxs = batch.target_edge_idx
+
+        edge_out = self.forward(batch.x, batch.edge_index, batch.edge_attr, target_edge_idxs)
+        target = batch.edge_y
+        loss = self.criterion(edge_out, target)
+        edge_out = torch.sigmoid(edge_out)
+        edge_pred = (edge_out > 0.5).float()
+        edge_acc = torchmetrics.functional.accuracy(edge_pred, target.int(), task="binary")
+        edge_recall = torchmetrics.functional.recall(edge_pred, target.int(), task="binary")
+        edge_precision = torchmetrics.functional.precision(edge_pred, target.int(), task="binary")
+
+        self.log("val_edge_acc", edge_acc, on_step=True, on_epoch=True, prog_bar=False, logger=True, batch_size=self.batch_size)
+        self.log("val_edge_recall", edge_recall, on_step=True, on_epoch=True, prog_bar=False, logger=True, batch_size=self.batch_size)
+        self.log("val_edge_precision", edge_precision, on_step=True, on_epoch=True, prog_bar=False, logger=True, batch_size=self.batch_size)
+        self.log("val_loss", loss, on_step=True, on_epoch=True, prog_bar=False, logger=True, batch_size=self.batch_size)
+
+        selected_edge_pred = edge_pred[target_edge_idxs]
+        selected_target = target[target_edge_idxs]
+        self.val_preds.append(selected_edge_pred.detach())
+        self.val_targets.append(selected_target.detach().int())
+   
+    def configure_optimizers(self):
+        optimizer = torch.optim.AdamW(self.parameters(), lr=self.lr)
+        return optimizer
+
+    def on_validation_epoch_end(self):
+        if not self.val_preds or not self.val_targets:
+            return super().on_validation_epoch_end()
+
+        preds = torch.cat(self.val_preds)
+        targets = torch.cat(self.val_targets)
+        cm = binary_confusion_matrix(preds, targets).detach().cpu().numpy().astype(float)
+        # cm = cm / max(len(preds), 1)
+        tn, fp, fn, tp = cm.flatten()
+        f1 = 2 * tp / (2 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else 0.0
+        self.log("val_f1", f1, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
+        tnfp = tn + fp
+        fntp = fn + tp
+        tn /= tnfp
+        fp /= tnfp
+        fn /= fntp
+        tp /= fntp
+        cm = torch.tensor([[tn, fp], [fn, tp]])
+
+        self.log("val_tp", tp, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
+        self.log("val_fp", fp, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
+        self.log("val_tn", tn, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
+        self.log("val_fn", fn, on_step=False, on_epoch=True, prog_bar=False, batch_size=self.batch_size)
+
+        if self.logger is not None and hasattr(self.logger, "experiment"):
+            exp = self.logger.experiment
+            fig, ax = plt.subplots(figsize=(4, 4))
+            im = ax.imshow(cm, cmap="Blues")
+            ax.set_title("Validation Confusion Matrix")
+            ax.set_xlabel("Predicted")
+            ax.set_ylabel("Actual")
+            ax.set_xticks([0, 1], labels=["Negative", "Positive"])
+            ax.set_yticks([0, 1], labels=["Negative", "Positive"])
+            for i in range(2):
+                for j in range(2):
+                    text_color = "white" if cm[i, j] > cm.max() * 0.5 else "black"
+                    ax.text(j, i, f"{cm[i, j]:.04f}", ha="center", va="center", color=text_color)
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            fig.tight_layout()
+            exp.add_figure("val_confusion_matrix", fig, global_step=self.current_epoch)
+            plt.close(fig)
+
+        self.val_preds.clear()
+        self.val_targets.clear()
+
+        return super().on_validation_epoch_end()
+
+    def on_train_epoch_end(self):
+        torch.cuda.empty_cache()
+        gc.collect()
+        return super().on_train_epoch_end()
+
